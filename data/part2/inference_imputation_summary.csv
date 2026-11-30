@@ -1,0 +1,6 @@
+predictor,development_median,development_n_imputed,holdout_n_imputed
+poverty,33.7,59,20
+unemployment,9.3,122,33
+linguistic_isolation,7.4,185,57
+ozone,0.046,0,0
+pm2_5,10.37,15,4

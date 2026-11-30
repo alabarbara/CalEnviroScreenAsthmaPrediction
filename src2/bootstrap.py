@@ -14,14 +14,14 @@ OUTPUT = ROOT / "data" / "part2"
 DEV_PATH = ROOT / "data" / "clean_data" / "eda_training.csv"
 RAW_PATH = ROOT / "data" / "calenviroscreen.csv"
 
-VARIABLES = [
-    "asthma",
+PREDICTORS = [
     "poverty",
     "unemployment",
     "linguistic_isolation",
     "ozone",
     "pm2_5",
 ]
+VARIABLES = ["asthma", *PREDICTORS]
 REGION_LEVELS = ["Bay Area", "Other", "San Joaquin Valley", "SoCal"]
 FORMULA = (
     "asthma ~ poverty + unemployment + linguistic_isolation + "
@@ -35,40 +35,55 @@ RANDOM_STATE = 42
 
 def tract_id(series: pd.Series) -> pd.Series:
     """Match part2_inference.R: strip whitespace and trailing .0 from tract IDs."""
-    cleaned = series.astype(str).str.strip().str.replace(r"\.0+$", "", regex=True)
-    return cleaned
+    return series.astype(str).str.strip().str.replace(r"\.0+$", "", regex=True)
 
 
-def load_development_analysis() -> pd.DataFrame:
-    """Rebuild the Q3a analysis frame: raw covariates + development region."""
-    dev = pd.read_csv(DEV_PATH, dtype={"census_tract": str})
-    raw = pd.read_csv(RAW_PATH, dtype={"census_tract": str})
+def load_development_imputed() -> pd.DataFrame:
+    """Same Q3a frame as part2_inference.R: drop missing asthma, median-impute predictors."""
+    na_values = ["", "NA", "N/A"]
+    dev = pd.read_csv(DEV_PATH, dtype={"census_tract": str}, na_values=na_values)
+    raw = pd.read_csv(RAW_PATH, dtype={"census_tract": str}, na_values=na_values)
 
     dev_ids = tract_id(dev["census_tract"])
     raw_ids = tract_id(raw["census_tract"])
 
-    if len(dev) != 6428 or dev_ids.duplicated().any() or raw_ids.duplicated().any():
+    if (
+        len(dev) != 6428
+        or len(raw) != 8035
+        or dev_ids.isna().any()
+        or raw_ids.isna().any()
+        or dev_ids.duplicated().any()
+        or raw_ids.duplicated().any()
+    ):
         raise ValueError("Inputs do not match the expected Part 1 split.")
 
-    # Map each development ID to its raw row position.
     raw_pos = pd.Series(np.arange(len(raw_ids)), index=raw_ids)
     try:
         matched = raw_pos.loc[dev_ids].to_numpy()
     except KeyError as exc:
         raise ValueError("Development tracts missing from raw data.") from exc
 
-    analysis = raw.iloc[matched][VARIABLES].copy()
-    analysis["region"] = pd.Categorical(
+    # Rebuild from raw so Part 1 imputation is not inherited.
+    development = raw.iloc[matched][VARIABLES].copy()
+    development["region"] = pd.Categorical(
         dev["region"].to_numpy(), categories=REGION_LEVELS
     )
-    if analysis["region"].isna().any():
+    if development["region"].isna().any():
         raise ValueError("Development region is missing for some tracts.")
-    return analysis.reset_index(drop=True)
 
+    # Do not impute outcomes.
+    development = development.loc[development["asthma"].notna()].copy()
 
-def complete_cases(data: pd.DataFrame) -> pd.DataFrame:
+    # Fit medians once on development predictors; apply to this same frame.
+    medians = development[PREDICTORS].median(axis=0, skipna=True)
+    if not np.isfinite(medians.to_numpy(dtype=float)).all():
+        raise ValueError("Development predictor medians are not finite.")
+    development[PREDICTORS] = development[PREDICTORS].fillna(medians)
+
     cols = VARIABLES + ["region"]
-    return data.loc[data[cols].notna().all(axis=1), cols].reset_index(drop=True)
+    if development[cols].isna().any().any():
+        raise ValueError("Imputed development frame still has missing values.")
+    return development[cols].reset_index(drop=True)
 
 
 def fit_ols(data: pd.DataFrame):
@@ -86,11 +101,11 @@ def bootstrap_p_value(samples: np.ndarray) -> float:
 
 
 def main() -> None:
-    analysis = load_development_analysis()
-    base = complete_cases(analysis)
+    # Medians are fixed once on development, then cases are resampled.
+    base = load_development_imputed()
     n = len(base)
     if n == 0:
-        raise ValueError("No complete cases available for the OLS specification.")
+        raise ValueError("No development rows available for the OLS specification.")
 
     point = fit_ols(base)
     terms = list(point.params.index)
@@ -130,7 +145,7 @@ def main() -> None:
                 "p_value": p_value,
                 "significant_at_5_pct": p_value < ALPHA,
                 "n_bootstrap": int(len(valid)),
-                "development_n_complete": int(n),
+                "development_n": int(n),
             }
         )
 
@@ -140,7 +155,7 @@ def main() -> None:
     results.to_csv(out_path, index=False)
 
     print(
-        f"Development complete cases: {n} of {len(analysis)}; "
+        f"Development imputed rows: {n}; "
         f"successful replicates: {len(valid)} of {N_BOOT}"
     )
     print(results.to_string(index=False))

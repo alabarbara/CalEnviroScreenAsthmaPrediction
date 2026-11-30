@@ -23,14 +23,14 @@ OUTPUT = ROOT / "data" / "part2"
 DEV_PATH = ROOT / "data" / "clean_data" / "eda_training.csv"
 RAW_PATH = ROOT / "data" / "calenviroscreen.csv"
 
-VARIABLES = [
-    "asthma",
+PREDICTORS = [
     "poverty",
     "unemployment",
     "linguistic_isolation",
     "ozone",
     "pm2_5",
 ]
+VARIABLES = ["asthma", *PREDICTORS]
 REGION_LEVELS = ["Bay Area", "Other", "San Joaquin Valley", "SoCal"]
 FORMULA = (
     "asthma ~ poverty + unemployment + linguistic_isolation + "
@@ -43,15 +43,23 @@ def tract_id(series: pd.Series) -> pd.Series:
     return series.astype(str).str.strip().str.replace(r"\.0+$", "", regex=True)
 
 
-def load_development_complete_cases() -> pd.DataFrame:
+def load_development_imputed() -> pd.DataFrame:
     """Same Q3a analysis frame as part2_inference.R / bootstrap.py."""
-    dev = pd.read_csv(DEV_PATH, dtype={"census_tract": str})
-    raw = pd.read_csv(RAW_PATH, dtype={"census_tract": str})
+    na_values = ["", "NA", "N/A"]
+    dev = pd.read_csv(DEV_PATH, dtype={"census_tract": str}, na_values=na_values)
+    raw = pd.read_csv(RAW_PATH, dtype={"census_tract": str}, na_values=na_values)
 
     dev_ids = tract_id(dev["census_tract"])
     raw_ids = tract_id(raw["census_tract"])
 
-    if len(dev) != 6428 or dev_ids.duplicated().any() or raw_ids.duplicated().any():
+    if (
+        len(dev) != 6428
+        or len(raw) != 8035
+        or dev_ids.isna().any()
+        or raw_ids.isna().any()
+        or dev_ids.duplicated().any()
+        or raw_ids.duplicated().any()
+    ):
         raise ValueError("Inputs do not match the expected Part 1 split.")
 
     raw_pos = pd.Series(np.arange(len(raw_ids)), index=raw_ids)
@@ -60,17 +68,27 @@ def load_development_complete_cases() -> pd.DataFrame:
     except KeyError as exc:
         raise ValueError("Development tracts missing from raw data.") from exc
 
-    analysis = raw.iloc[matched][VARIABLES].copy()
-    analysis["region"] = pd.Categorical(
+    # Rebuild from raw so Part 1 imputation is not inherited.
+    development = raw.iloc[matched][VARIABLES].copy()
+    development["region"] = pd.Categorical(
         dev["region"].to_numpy(), categories=REGION_LEVELS
     )
-    if analysis["region"].isna().any():
+    if development["region"].isna().any():
         raise ValueError("Development region is missing for some tracts.")
 
+    # Do not impute outcomes.
+    development = development.loc[development["asthma"].notna()].copy()
+
+    # Fit medians once on development predictors; apply to this same frame.
+    medians = development[PREDICTORS].median(axis=0, skipna=True)
+    if not np.isfinite(medians.to_numpy(dtype=float)).all():
+        raise ValueError("Development predictor medians are not finite.")
+    development[PREDICTORS] = development[PREDICTORS].fillna(medians)
+
     cols = VARIABLES + ["region"]
-    return analysis.loc[analysis[cols].notna().all(axis=1), cols].reset_index(
-        drop=True
-    )
+    if development[cols].isna().any().any():
+        raise ValueError("Imputed development frame still has missing values.")
+    return development[cols].reset_index(drop=True)
 
 
 def benjamini_hochberg(p_values: pd.Series, alpha: float = ALPHA) -> pd.DataFrame:
@@ -96,7 +114,7 @@ def benjamini_hochberg(p_values: pd.Series, alpha: float = ALPHA) -> pd.DataFram
 
 
 def main() -> None:
-    data = load_development_complete_cases()
+    data = load_development_imputed()
     fit = smf.ols(FORMULA, data=data).fit()
 
     # All coefficients, including the intercept (m = number of terms).
@@ -105,7 +123,7 @@ def main() -> None:
     bh.insert(1, "estimate", fit.params.reindex(bh["term"]).to_numpy(dtype=float))
     bh["alpha"] = ALPHA
     bh["m_tests"] = len(p_values)
-    bh["development_n_complete"] = int(fit.nobs)
+    bh["development_n"] = int(fit.nobs)
 
     # Stable column order for the CSV.
     results = bh[
@@ -118,7 +136,7 @@ def main() -> None:
             "p_le_threshold",
             "alpha",
             "m_tests",
-            "development_n_complete",
+            "development_n",
         ]
     ]
 
@@ -127,7 +145,7 @@ def main() -> None:
     results.to_csv(out_path, index=False)
 
     print(
-        f"Development complete cases: {int(fit.nobs)}; "
+        f"Development imputed rows: {int(fit.nobs)}; "
         f"tests (incl. intercept): {len(p_values)}; alpha={ALPHA}"
     )
     print(results.to_string(index=False))
