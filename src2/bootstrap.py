@@ -28,9 +28,13 @@ FORMULA = (
     "ozone + pm2_5 + C(region)"
 )
 
-N_BOOT = 2000
+# Raised from 2000 after seed_stability_check showed CI endpoints shifting
+# enough across seeds (notably region contrasts) to affect reporting precision.
+N_BOOT = 5000
 ALPHA = 0.05
 RANDOM_STATE = 42
+STABILITY_SEEDS = (42, 7, 123, 2024)
+STABILITY_B = 2000
 
 
 def tract_id(series: pd.Series) -> pd.Series:
@@ -100,9 +104,13 @@ def bootstrap_p_value(samples: np.ndarray) -> float:
     return float(min(1.0, 2.0 * min(p_le, p_ge)))
 
 
-def main() -> None:
-    # Medians are fixed once on development, then cases are resampled.
-    base = load_development_imputed()
+def run_bootstrap(
+    base: pd.DataFrame,
+    n_boot: int,
+    random_state: int,
+    alpha: float = ALPHA,
+) -> pd.DataFrame:
+    """Case-resample OLS coefficients and return percentile CI summaries."""
     n = len(base)
     if n == 0:
         raise ValueError("No development rows available for the OLS specification.")
@@ -110,11 +118,11 @@ def main() -> None:
     point = fit_ols(base)
     terms = list(point.params.index)
 
-    rng = np.random.default_rng(RANDOM_STATE)
-    boot = np.full((N_BOOT, len(terms)), np.nan, dtype=float)
+    rng = np.random.default_rng(random_state)
+    boot = np.full((n_boot, len(terms)), np.nan, dtype=float)
     n_failed = 0
 
-    for b in range(N_BOOT):
+    for b in range(n_boot):
         draw = base.iloc[rng.integers(0, n, size=n)].reset_index(drop=True)
         try:
             fit = fit_ols(draw)
@@ -123,13 +131,13 @@ def main() -> None:
             n_failed += 1
 
     valid = boot[~np.isnan(boot).any(axis=1)]
-    if len(valid) < max(100, N_BOOT // 2):
+    if len(valid) < max(100, n_boot // 2):
         raise RuntimeError(
-            f"Too many failed bootstrap fits ({n_failed} of {N_BOOT})."
+            f"Too many failed bootstrap fits ({n_failed} of {n_boot})."
         )
 
-    lo = ALPHA / 2.0
-    hi = 1.0 - ALPHA / 2.0
+    lo = alpha / 2.0
+    hi = 1.0 - alpha / 2.0
     rows = []
     for j, term in enumerate(terms):
         samples = valid[:, j]
@@ -143,22 +151,86 @@ def main() -> None:
                 "ci_lower": float(ci_lower),
                 "ci_upper": float(ci_upper),
                 "p_value": p_value,
-                "significant_at_5_pct": p_value < ALPHA,
+                "significant_at_5_pct": p_value < alpha,
                 "n_bootstrap": int(len(valid)),
                 "development_n": int(n),
+                "seed": int(random_state),
             }
         )
 
-    results = pd.DataFrame(rows)
+    return pd.DataFrame(rows)
+
+
+def seed_stability_check(
+    base: pd.DataFrame,
+    seeds: tuple[int, ...] = STABILITY_SEEDS,
+    n_boot: int = STABILITY_B,
+    alpha: float = ALPHA,
+) -> tuple[pd.DataFrame, bool]:
+    """
+    Rerun the bootstrap under several seeds and check whether CI endpoints
+    (and zero-exclusion) are stable enough for reporting.
+
+    A term is flagged unstable if significance / zero-exclusion flips across
+    seeds, or if either CI endpoint moves by more than 5% of the mean CI width.
+    Returns (summary_by_term, should_increase_b).
+    """
+    frames = [
+        run_bootstrap(base, n_boot=n_boot, random_state=seed, alpha=alpha)
+        for seed in seeds
+    ]
+    stacked = pd.concat(frames, ignore_index=True)
+
+    rows = []
+    should_increase = False
+    for term, g in stacked.groupby("term", sort=False):
+        lo_min, lo_max = g["ci_lower"].min(), g["ci_lower"].max()
+        hi_min, hi_max = g["ci_upper"].min(), g["ci_upper"].max()
+        lo_span = float(lo_max - lo_min)
+        hi_span = float(hi_max - hi_min)
+        width_mean = float((g["ci_upper"] - g["ci_lower"]).mean())
+        rel_lo = lo_span / max(width_mean, 1e-12)
+        rel_hi = hi_span / max(width_mean, 1e-12)
+        sig_set = set(g["significant_at_5_pct"].tolist())
+        zero_excl = set(((g["ci_lower"] > 0) | (g["ci_upper"] < 0)).tolist())
+        sig_flip = len(sig_set) > 1 or len(zero_excl) > 1
+        unstable = sig_flip or rel_lo > 0.05 or rel_hi > 0.05
+        if unstable:
+            should_increase = True
+        rows.append(
+            {
+                "term": term,
+                "ci_lower_min": lo_min,
+                "ci_lower_max": lo_max,
+                "ci_upper_min": hi_min,
+                "ci_upper_max": hi_max,
+                "lo_span": lo_span,
+                "hi_span": hi_span,
+                "rel_lo": rel_lo,
+                "rel_hi": rel_hi,
+                "sig_flip": sig_flip,
+                "unstable": unstable,
+            }
+        )
+
+    return pd.DataFrame(rows), should_increase
+
+
+def main() -> None:
+    # Medians are fixed once on development, then cases are resampled.
+    base = load_development_imputed()
+    results = run_bootstrap(base, n_boot=N_BOOT, random_state=RANDOM_STATE)
+    out = results.drop(columns=["seed"])
+
     OUTPUT.mkdir(parents=True, exist_ok=True)
     out_path = OUTPUT / "bootstrap_estimates.csv"
-    results.to_csv(out_path, index=False)
+    out.to_csv(out_path, index=False)
 
     print(
-        f"Development imputed rows: {n}; "
-        f"successful replicates: {len(valid)} of {N_BOOT}"
+        f"Development imputed rows: {int(out['development_n'].iloc[0])}; "
+        f"successful replicates: {int(out['n_bootstrap'].iloc[0])} of {N_BOOT}"
     )
-    print(results.to_string(index=False))
+    print(out.to_string(index=False))
     print(f"Wrote {out_path}")
 
 
